@@ -22,9 +22,9 @@ local COLORS = {
 }
 local state = {
 	npc = false, player = false, names = true, health = false, distance = false, walls = true,
-	npcColor = COLORS[1], playerColor = COLORS[2], modelColor = COLORS[4],
+	npcColor = COLORS[1], playerColor = COLORS[2], modelColor = nil,
 	fly = false, noclip = false, infJump = false, clickTp = false, bright = false,
-	flySpeed = 60, volume = 0.5,
+	flySpeed = 60, volume = 0.5, teamColor = false,
 }
 
 local function character()
@@ -48,13 +48,16 @@ local function apply(hum, myRoot)
 	if plr == me then return end
 
 	local on, color = state.npc, state.npcColor
-	if plr then on, color = state.player, state.playerColor end
+	if plr then
+		on, color = state.player, state.playerColor
+		if state.teamColor and not plr.Neutral then color = plr.TeamColor.Color end
+	end
 
-	local hl = model:FindFirstChild("AdminHL")
+	local hl = model:FindFirstChild("AdminHL_v2")
 	if on then
 		if not hl then
 			hl = Instance.new("Highlight")
-			hl.Name = "AdminHL"
+			hl.Name = "AdminHL_v2"
 			hl.FillTransparency = 0.6
 			hl.Parent = model
 		end
@@ -76,11 +79,11 @@ local function apply(hum, myRoot)
 	end
 	if #info > 0 then table.insert(lines, table.concat(info, "  |  ")) end
 
-	local tag = head:FindFirstChild("AdminTag")
+	local tag = head:FindFirstChild("AdminTag_v2")
 	if on and #lines > 0 then
 		if not tag then
 			tag = Instance.new("BillboardGui")
-			tag.Name = "AdminTag"
+			tag.Name = "AdminTag_v2"
 			tag.Size = UDim2.fromOffset(180, 34)
 			tag.StudsOffset = Vector3.new(0, 2.5, 0)
 			tag.AlwaysOnTop = true
@@ -159,7 +162,7 @@ local function button(parent, text, props)
 	return round(b)
 end
 
-local gui = make("ScreenGui", me:WaitForChild("PlayerGui"), { Name = "AdminGui", ResetOnSpawn = false })
+local gui = make("ScreenGui", me:WaitForChild("PlayerGui"), { Name = "AdminGui", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
 local frame = round(make("Frame", gui, {
 	Size = UDim2.fromOffset(340, 390), Position = UDim2.fromScale(0.5, 0.5),
 	AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = BG, Active = true,
@@ -325,6 +328,7 @@ local function palette(page, text, key)
 			refresh()
 		end)
 	end
+	return r
 end
 
 ---------------- TAB ĐỊNH VỊ ----------------
@@ -335,8 +339,17 @@ toggle(esp, "Hiện tên", "names")
 toggle(esp, "Hiện máu", "health")
 toggle(esp, "Hiện khoảng cách", "distance")
 toggle(esp, "Nhìn xuyên tường", "walls")
+local teamLock
+toggle(esp, "Màu theo team", "teamColor", function(v)
+	if teamLock then teamLock.Visible = v end
+end)
 palette(esp, "Màu NPC", "npcColor")
-palette(esp, "Màu người chơi", "playerColor")
+-- Lớp khóa phủ lên bảng màu người chơi khi đang dùng màu team
+teamLock = round(make("TextButton", palette(esp, "Màu người chơi", "playerColor"), {
+	Size = UDim2.fromScale(1, 1), ZIndex = 5, AutoButtonColor = false, Visible = false,
+	BackgroundColor3 = SURFACE, BackgroundTransparency = 0.1,
+	Text = "🔒 Đang dùng màu team", TextColor3 = MUTED, Font = Enum.Font.GothamBold, TextSize = 13,
+}))
 
 ---------------- TAB NHÂN VẬT ----------------
 local mine = pages["Nhân vật"]
@@ -422,7 +435,51 @@ local search = round(make("TextBox", list, {
 }))
 local rows, spectating = {}, nil
 
-local function rebuild()
+local popup = round(make("TextButton", frame, {
+	Text = "", AutoButtonColor = false, Visible = false, ZIndex = 10,
+	Position = UDim2.fromOffset(12, 88), Size = UDim2.new(1, -24, 1, -100), BackgroundColor3 = BG,
+}))
+local function copyField(name, y)
+	label(popup, name, { Position = UDim2.fromOffset(10, y), Size = UDim2.new(1, -20, 0, 18), TextColor3 = MUTED })
+	local box = round(make("TextBox", popup, {
+		Position = UDim2.fromOffset(10, y + 22), Size = UDim2.new(1, -20, 0, 32), Text = "",
+		BackgroundColor3 = SURFACE, TextColor3 = TEXT, Font = Enum.Font.Gotham, TextSize = 15,
+		ClearTextOnFocus = false,
+	}))
+	local value = ""
+	box.Focused:Connect(function()
+		task.delay(0.1, function() -- bôi đen sẵn toàn bộ
+			if box:IsFocused() then
+				box.CursorPosition = #box.Text + 1
+				box.SelectionStart = 1
+			end
+		end)
+	end)
+	box.FocusLost:Connect(function() box.Text = value end)
+	return function(v) value, box.Text = v, v end, box
+end
+local setUser, userBox = copyField("Username", 8)
+local setDisplay = copyField("Tên hiển thị", 68)
+local setId = copyField("UserId", 128)
+label(popup, "Bấm vào ô rồi nhấn Ctrl + C để chép", {
+	Position = UDim2.fromOffset(10, 192), Size = UDim2.new(1, -20, 0, 20), TextColor3 = MUTED, TextSize = 12,
+})
+button(popup, "Đóng", { Position = UDim2.fromOffset(10, 220), Size = UDim2.new(1, -20, 0, 30) })
+	.Activated:Connect(function() popup.Visible = false end)
+list:GetPropertyChangedSignal("Visible"):Connect(function()
+	if not list.Visible then popup.Visible = false end
+end)
+local function showCopy(p)
+	setUser(p.Name)
+	setDisplay(p.DisplayName)
+	setId(tostring(p.UserId))
+	popup.Visible = true
+	if UIS.KeyboardEnabled then
+		task.defer(function() userBox:CaptureFocus() end)
+	end
+end
+
+local function rebuild(leaving)
 	for _, r in ipairs(rows) do r:Destroy() end
 	table.clear(rows)
 	local q = search.Text:lower()
@@ -430,13 +487,16 @@ local function rebuild()
 	table.sort(all, function(a, b) return a.Name:lower() < b.Name:lower() end)
 	for _, p in ipairs(all) do
 		local full = (p.DisplayName .. " @" .. p.Name):lower()
-		if p ~= me and full:find(q, 1, true) then
+		if p ~= me and p ~= leaving and full:find(q, 1, true) then
 			local r = row(list, 36)
 			table.insert(rows, r)
 			label(r, p.DisplayName, {
-				Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -140, 1, 0),
+				Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -192, 1, 0),
 				TextTruncate = Enum.TextTruncate.AtEnd,
 			})
+			button(r, "Chép", {
+				Position = UDim2.new(1, -178, 0, 5), Size = UDim2.fromOffset(48, 26), BackgroundColor3 = BG,
+			}).Activated:Connect(function() showCopy(p) end)
 			local tp = button(r, "Đến", {
 				Position = UDim2.new(1, -124, 0, 5), Size = UDim2.fromOffset(54, 26), BackgroundColor3 = BG,
 			})
@@ -448,6 +508,8 @@ local function rebuild()
 				local mychar = character()
 				local target = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 				if mychar and target then
+					local _, hum = character()
+					if hum then hum.Sit = false end
 					mychar:PivotTo(target.CFrame * CFrame.new(0, 0, 4))
 					toast("Đã đến chỗ " .. p.DisplayName)
 				else
@@ -466,14 +528,14 @@ local function rebuild()
 	end
 end
 search:GetPropertyChangedSignal("Text"):Connect(rebuild)
-Players.PlayerAdded:Connect(rebuild)
+Players.PlayerAdded:Connect(function() rebuild() end)
 Players.PlayerRemoving:Connect(function(p)
 	if spectating == p then
 		spectating = nil
 		local _, hum = character()
 		if hum then workspace.CurrentCamera.CameraSubject = hum end
 	end
-	task.defer(rebuild)
+	task.defer(rebuild, p)
 end)
 rebuild()
 selectTab("Định vị")
@@ -516,21 +578,28 @@ refreshModels = function()
 	for _, path in pairs(selected) do
 		for _, o in ipairs(find(path)) do want(o) end
 	end
+	local count = 0
 	for o, hl in pairs(modelHL) do
-		if not wanted[o] or hl.Parent ~= o then
+		if not wanted[o] or hl.Parent ~= o or o:FindFirstChild("AdminHL_v2") then
 			hl:Destroy()
 			modelHL[o] = nil
+		else
+			count += 1
 		end
 	end
 	for o in pairs(wanted) do
 		local hl = modelHL[o]
-		if not hl then
+		if not hl and count < 200 and not o:FindFirstChild("AdminHL_v2") then
 			hl = make("Highlight", o, { Name = "AdminModelHL", FillTransparency = 0.6 })
 			modelHL[o] = hl
+			count += 1
 		end
-		hl.FillColor, hl.OutlineColor = state.modelColor, state.modelColor
-		hl.DepthMode = state.walls and Enum.HighlightDepthMode.AlwaysOnTop
-			or Enum.HighlightDepthMode.Occluded
+		if hl then
+			local color = state.modelColor or ACCENT -- chưa chọn màu thì theo theme
+			hl.FillColor, hl.OutlineColor = color, color
+			hl.DepthMode = state.walls and Enum.HighlightDepthMode.AlwaysOnTop
+				or Enum.HighlightDepthMode.Occluded
+		end
 	end
 end
 
@@ -627,7 +696,7 @@ local function applyTheme(colors)
 	local old = { BG, SURFACE, ACCENT, TEXT, MUTED }
 	local function swap(o, prop)
 		for i, c in ipairs(old) do
-			if o[prop] == c then
+			if o[prop]:ToHex() == c:ToHex() then
 				o[prop] = colors[i]
 				return
 			end
@@ -641,6 +710,7 @@ local function applyTheme(colors)
 		if o:IsA("UIStroke") then swap(o, "Color") end
 	end
 	BG, SURFACE, ACCENT, TEXT, MUTED = table.unpack(colors)
+	refreshModels()
 end
 
 local config = make("ScrollingFrame", frame, {
@@ -776,7 +846,7 @@ UIS.InputBegan:Connect(function(input, typing)
 end)
 UIS.JumpRequest:Connect(function()
 	local _, hum = character()
-	if state.infJump and hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+	if state.infJump and hum and hum.Health > 0 then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
 end)
 
 RunService.Stepped:Connect(function()
@@ -793,6 +863,7 @@ end)
 RunService.RenderStepped:Connect(function()
 	local _, hum, root = character()
 	if not (state.fly and hum and root) then return end
+	if hum.Health <= 0 then stopFly() return end
 	if not flyAtt or flyAtt.Parent ~= root then
 		stopFly()
 		flyAtt = make("Attachment", root, {})
