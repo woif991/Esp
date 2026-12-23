@@ -1,3 +1,94 @@
+-- Script (server): đặt trong ServerScriptService
+-- Dùng TextGenerator của Roblox: không cần API key, không cần HTTP
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local OWNER_ID = 11207338440
+
+local remote = Instance.new("RemoteFunction")
+remote.Name = "AIChat"
+remote.Parent = ReplicatedStorage
+
+local generator = Instance.new("TextGenerator")
+generator.Temperature = 0.8
+generator.Parent = workspace
+
+local contextToken = nil -- giúp AI nhớ cuộc trò chuyện
+local last = 0
+
+local function cut(s, n)
+	local stop = utf8.offset(s, n + 1)
+	return stop and s:sub(1, stop - 1) or s
+end
+
+local SYSTEM = [[
+Bạn điều khiển nhân vật trong một game Roblox và chat như một người chơi bình thường.
+Cách nói: rất ngắn (thường 2-10 từ), thân thiện, viết thường, đôi khi dùng từ đệm hoặc tiếng lóng nhẹ của ngôn ngữ đang nói.
+Không nói kiểu trợ lý, không giải thích dài, không liệt kê.
+Nội dung phải phù hợp với trẻ em. Không hỏi hay tiết lộ thông tin cá nhân, không rủ sang nền tảng khác.
+Nếu ai thật lòng hỏi bạn có phải bot/AI không, hãy nói thật là AI (vẫn giọng tự nhiên).
+Chỉ trả về JSON: {"say":"...","action":"wander|follow|stop|jump|none"}
+"follow" khi họ rủ đi theo, "stop" khi bảo đứng lại, "wander" khi bảo đi chơi tiếp.
+]]
+
+local SCHEMA = HttpService:JSONEncode({
+	type = "object",
+	properties = {
+		say = { type = "string" },
+		action = { type = "string", enum = { "wander", "follow", "stop", "jump", "none" } },
+	},
+	required = { "say", "action" },
+})
+
+-- Đọc JSON; nếu AI trả chữ thường thì vẫn dùng làm câu chat
+local function parse(raw)
+	local json = raw:match("%b{}")
+	if json then
+		local ok, data = pcall(HttpService.JSONDecode, HttpService, json)
+		if ok and type(data.say) == "string" then
+			return data.say, data.action
+		end
+		return nil -- JSON hỏng: im lặng, không chat ra ký tự lạ
+	end
+	if raw:find("{", 1, true) then return nil end
+	return raw, "none"
+end
+
+remote.OnServerInvoke = function(player, name, text, emotion, language)
+	if player.UserId ~= OWNER_ID then return nil end
+	if type(name) ~= "string" or type(text) ~= "string" or type(emotion) ~= "string" or type(language) ~= "string" then return nil end
+	if os.clock() - last < 2 then return nil end
+	last = os.clock()
+
+	local languageRule = "Trả lời bằng ngôn ngữ: " .. cut(language, 30)
+	if language == "Tự động" then
+		languageRule = "Trả lời bằng đúng ngôn ngữ người kia vừa dùng."
+	end
+	generator.SystemPrompt = SYSTEM .. "\nCảm xúc hiện tại: " .. cut(emotion, 30) .. "\n" .. languageRule
+
+	local ok, response = pcall(function()
+		return generator:GenerateTextAsync({
+			UserPrompt = cut(name, 40) .. ": " .. cut(text, 200),
+			ContextToken = contextToken,
+			MaxTokens = 200,
+			JsonSchema = SCHEMA,
+		})
+	end)
+
+	if not ok then
+		warn("Lỗi TextGenerator:", response)
+		contextToken = nil -- phòng khi token cũ bị lỗi
+		return nil
+	end
+
+	contextToken = response.ContextToken
+	local say, action = parse(response.GeneratedText or "")
+	if not say then return nil end
+
+	return { say = cut(say, 150), action = action }
+end
+
+
 -- LocalScript: đặt trong StarterPlayer > StarterPlayerScripts
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
