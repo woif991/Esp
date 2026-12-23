@@ -1,94 +1,3 @@
--- Script (server): đặt trong ServerScriptService
--- Dùng TextGenerator của Roblox: không cần API key, không cần HTTP
-local HttpService = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-local OWNER_ID = 11207338440
-
-local remote = Instance.new("RemoteFunction")
-remote.Name = "AIChat"
-remote.Parent = ReplicatedStorage
-
-local generator = Instance.new("TextGenerator")
-generator.Temperature = 0.8
-generator.Parent = workspace
-
-local contextToken = nil -- giúp AI nhớ cuộc trò chuyện
-local last = 0
-
-local function cut(s, n)
-	local stop = utf8.offset(s, n + 1)
-	return stop and s:sub(1, stop - 1) or s
-end
-
-local SYSTEM = [[
-Bạn điều khiển nhân vật trong một game Roblox và chat như một người chơi bình thường.
-Cách nói: rất ngắn (thường 2-10 từ), thân thiện, viết thường, đôi khi dùng từ đệm hoặc tiếng lóng nhẹ của ngôn ngữ đang nói.
-Không nói kiểu trợ lý, không giải thích dài, không liệt kê.
-Nội dung phải phù hợp với trẻ em. Không hỏi hay tiết lộ thông tin cá nhân, không rủ sang nền tảng khác.
-Nếu ai thật lòng hỏi bạn có phải bot/AI không, hãy nói thật là AI (vẫn giọng tự nhiên).
-Chỉ trả về JSON: {"say":"...","action":"wander|follow|stop|jump|none"}
-"follow" khi họ rủ đi theo, "stop" khi bảo đứng lại, "wander" khi bảo đi chơi tiếp.
-]]
-
-local SCHEMA = HttpService:JSONEncode({
-	type = "object",
-	properties = {
-		say = { type = "string" },
-		action = { type = "string", enum = { "wander", "follow", "stop", "jump", "none" } },
-	},
-	required = { "say", "action" },
-})
-
--- Đọc JSON; nếu AI trả chữ thường thì vẫn dùng làm câu chat
-local function parse(raw)
-	local json = raw:match("%b{}")
-	if json then
-		local ok, data = pcall(HttpService.JSONDecode, HttpService, json)
-		if ok and type(data.say) == "string" then
-			return data.say, data.action
-		end
-		return nil -- JSON hỏng: im lặng, không chat ra ký tự lạ
-	end
-	if raw:find("{", 1, true) then return nil end
-	return raw, "none"
-end
-
-remote.OnServerInvoke = function(player, name, text, emotion, language)
-	if player.UserId ~= OWNER_ID then return nil end
-	if type(name) ~= "string" or type(text) ~= "string" or type(emotion) ~= "string" or type(language) ~= "string" then return nil end
-	if os.clock() - last < 2 then return nil end
-	last = os.clock()
-
-	local languageRule = "Trả lời bằng ngôn ngữ: " .. cut(language, 30)
-	if language == "Tự động" then
-		languageRule = "Trả lời bằng đúng ngôn ngữ người kia vừa dùng."
-	end
-	generator.SystemPrompt = SYSTEM .. "\nCảm xúc hiện tại: " .. cut(emotion, 30) .. "\n" .. languageRule
-
-	local ok, response = pcall(function()
-		return generator:GenerateTextAsync({
-			UserPrompt = cut(name, 40) .. ": " .. cut(text, 200),
-			ContextToken = contextToken,
-			MaxTokens = 200,
-			JsonSchema = SCHEMA,
-		})
-	end)
-
-	if not ok then
-		warn("Lỗi TextGenerator:", response)
-		contextToken = nil -- phòng khi token cũ bị lỗi
-		return nil
-	end
-
-	contextToken = response.ContextToken
-	local say, action = parse(response.GeneratedText or "")
-	if not say then return nil end
-
-	return { say = cut(say, 150), action = action }
-end
-
-
 -- LocalScript: đặt trong StarterPlayer > StarterPlayerScripts
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -97,9 +6,11 @@ local PathfindingService = game:GetService("PathfindingService")
 
 local OWNER_ID = 11207338440
 local player = Players.LocalPlayer
-if player.UserId ~= OWNER_ID then return end
-
-local remote = ReplicatedStorage:WaitForChild("AIChat")
+print("[AI] Client đã chạy. UserId của bạn:", player.UserId)
+if player.UserId ~= OWNER_ID and not game:GetService("RunService"):IsStudio() then
+	warn("[AI] UserId không khớp OWNER_ID nên không hiện GUI")
+	return
+end
 
 local EMOTIONS = { "Bình thường", "Vui vẻ", "Ngại ngùng", "Cà khịa nhẹ", "Buồn", "Hào hứng" }
 local emotionIndex = 1
@@ -113,6 +24,14 @@ local cooldown = 5
 local mode = "wander" -- wander / follow / stop
 local target = nil
 local moveVersion = 0
+local obbyOn = false
+local heading = Vector3.new(0, 0, -1)
+local visited = {}
+local lastChar = nil
+local needScan = false
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local save = function() end -- gán ở cuối script
 
 ---------------- GUI ----------------
 local UserInputService = game:GetService("UserInputService")
@@ -153,7 +72,7 @@ local function label(parent, text, props)
 	return o
 end
 
-local FULL = UDim2.fromOffset(250, 300)
+local FULL = UDim2.fromOffset(250, 412)
 local SMALL = UDim2.fromOffset(250, 46)
 
 local frame = new("Frame", {
@@ -165,7 +84,15 @@ new("UIStroke", { Color = ACCENT, Transparency = 0.5, Thickness = 1.5 }, frame)
 
 -- tự thu nhỏ trên màn hình thấp (điện thoại)
 local scale = new("UIScale", {}, frame)
-scale.Scale = math.min(1, (workspace.CurrentCamera.ViewportSize.Y - 80) / 300)
+local camera = workspace.CurrentCamera
+local function rescale()
+	local height = camera.ViewportSize.Y
+	if height > 100 then -- lúc mới vào game kích thước có thể chưa có
+		scale.Scale = math.clamp((height - 80) / 412, 0.6, 1)
+	end
+end
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(rescale)
+rescale()
 
 -- thanh tiêu đề
 local header = new("Frame", { Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = true }, frame)
@@ -198,13 +125,77 @@ local function row(y, title, class, value)
 	return o
 end
 
-local distBox = row(52, "Khoảng cách", "TextBox", "20")
+local distBox = row(52, "Tầm trả lời", "TextBox", "20")
 local cdBox = row(94, "Cooldown (s)", "TextBox", "5")
-local emoButton = row(136, "Cảm xúc", "TextButton", EMOTIONS[1])
-local langButton = row(178, "Ngôn ngữ", "TextButton", LANGUAGES[1])
+local walkBox = row(136, "Tầm đi 0-inf", "TextBox", "25")
+local menus = {}
+local function closeMenus(except)
+	for _, menu in menus do
+		if menu ~= except then
+			menu.list.Visible = false
+			menu.refresh()
+		end
+	end
+end
+
+local function dropdown(y, title, options, getIndex, setIndex)
+	local button = row(y, title, "TextButton", "")
+	local list = new("ScrollingFrame", {
+		Position = UDim2.fromOffset(118, y + 38), Size = UDim2.fromOffset(118, 120),
+		CanvasSize = UDim2.fromOffset(0, #options * 30), ScrollBarThickness = 4,
+		BackgroundColor3 = FIELD, BorderSizePixel = 0, Visible = false, ZIndex = 5,
+	}, frame)
+	round(list)
+	new("UIStroke", { Color = ACCENT }, list)
+
+	local menu = { list = list }
+	function menu.refresh()
+		button.Text = options[getIndex()] .. (list.Visible and " ↓" or " >")
+	end
+	table.insert(menus, menu)
+
+	for i, name in options do
+		local item = new("TextButton", {
+			Position = UDim2.fromOffset(0, (i - 1) * 30), Size = UDim2.new(1, 0, 0, 30),
+			BackgroundTransparency = 1, Text = name, TextColor3 = TEXT,
+			Font = Enum.Font.GothamMedium, TextSize = 13, ZIndex = 6,
+		}, list)
+		item.Activated:Connect(function()
+			setIndex(i)
+			list.Visible = false
+			menu.refresh()
+			save()
+		end)
+	end
+
+	button.Activated:Connect(function()
+		closeMenus(menu)
+		list.Visible = not list.Visible
+		menu.refresh()
+	end)
+	menu.refresh()
+	return menu
+end
+
+dropdown(178, "Cảm xúc", EMOTIONS, function() return emotionIndex end, function(i) emotionIndex = i end)
+dropdown(220, "Ngôn ngữ", LANGUAGES, function() return languageIndex end, function(i) languageIndex = i end)
+
+local obbyButton = row(262, "Nhảy obby", "TextButton", "Tắt")
+obbyButton.Activated:Connect(function()
+	obbyOn = not obbyOn
+	obbyButton.Text = obbyOn and "Bật" or "Tắt"
+	lastChar = nil
+	moveVersion += 1
+	save()
+end)
+
+local status = label(frame, "Đang tắt", {
+	Position = UDim2.fromOffset(14, 376), Size = UDim2.new(1, -28, 0, 26),
+	TextColor3 = MUTED, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Center,
+})
 
 local toggle = new("TextButton", {
-	Position = UDim2.fromOffset(14, 234), Size = UDim2.new(1, -28, 0, 50),
+	Position = UDim2.fromOffset(14, 318), Size = UDim2.new(1, -28, 0, 50),
 	BackgroundColor3 = ACCENT, BorderSizePixel = 0, Text = "BẬT",
 	TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 17,
 }, frame)
@@ -214,16 +205,6 @@ toggle:GetPropertyChangedSignal("Text"):Connect(function()
 	local on = toggle.Text == "TẮT"
 	TweenService:Create(toggle, TweenInfo.new(0.2), { BackgroundColor3 = on and RED or ACCENT }):Play()
 	dot.BackgroundColor3 = on and GREEN or RED
-end)
-
-emoButton.Activated:Connect(function()
-	emotionIndex = emotionIndex % #EMOTIONS + 1
-	emoButton.Text = EMOTIONS[emotionIndex]
-end)
-
-langButton.Activated:Connect(function()
-	languageIndex = languageIndex % #LANGUAGES + 1
-	langButton.Text = LANGUAGES[languageIndex]
 end)
 
 -- kéo thả bằng chuột hoặc ngón tay
@@ -259,7 +240,11 @@ end
 local function rayParams()
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { player.Character }
+	local ignore = {}
+	for _, p in Players:GetPlayers() do
+		if p.Character then table.insert(ignore, p.Character) end
+	end
+	params.FilterDescendantsInstances = ignore
 	params.RespectCanCollide = true
 	return params
 end
@@ -268,16 +253,36 @@ local function findFloor(pos)
 	return workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -20, 0), rayParams())
 end
 
--- Quét 12 hướng: tránh tường, chỉ chọn chỗ có sàn
+local BODY_RADIUS = 1.8 -- quét bằng khối cầu to cỡ thân người
+
+local function blocked(from, offset)
+	return workspace:Spherecast(from, BODY_RADIUS, offset, rayParams())
+end
+
+local function walkRange() -- 0 = đứng yên, inf = không giới hạn
+	local text = walkBox.Text:lower():gsub("%s", "")
+	if text == "inf" or text == "∞" or text == "vôhạn" or text == "vohan" then
+		return math.huge
+	end
+	local n = tonumber(text)
+	if not n or n ~= n then return 25 end
+	return math.max(n, 0)
+end
+
+-- Quét 16 hướng: tránh tường, chỉ chọn chỗ có sàn
 local function pickPoint(root)
+	local range = walkRange()
+	if range <= 0 then return end
+	local reach = math.min(range, 500) -- mỗi chặng tối đa 500, hết chặng đi tiếp
+	local shortest = math.min(6, reach)
 	local choices = {}
-	for i = 0, 11 do
-		local angle = math.rad(i * 30)
+	for i = 0, 15 do
+		local angle = math.rad(i * 22.5)
 		local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
-		local wall = workspace:Raycast(root.Position, dir * 25, rayParams())
-		local free = wall and (wall.Distance - 3) or 25
-		if free > 6 then
-			local floor = findFloor(root.Position + dir * math.random(6, math.floor(free)))
+		local wall = blocked(root.Position, dir * reach)
+		local free = wall and (wall.Distance - 2) or reach
+		if free >= shortest then
+			local floor = findFloor(root.Position + dir * (shortest + math.random() * (free - shortest)))
 			if floor then table.insert(choices, floor.Position) end
 		end
 	end
@@ -286,46 +291,276 @@ local function pickPoint(root)
 	end
 end
 
+local function computePath(from, goal)
+	-- thử đi cách xa tường trước, không được thì mới đi sát (cửa hẹp)
+	for _, radius in { 3, 2 } do
+		local path = PathfindingService:CreatePath({
+			AgentRadius = radius,
+			AgentHeight = 5,
+			AgentCanJump = true,
+			AgentCanClimb = true,
+			WaypointSpacing = 4,
+		})
+		local ok = pcall(path.ComputeAsync, path, from, goal)
+		if ok and path.Status == Enum.PathStatus.Success then
+			return path:GetWaypoints()
+		end
+	end
+end
+
+-- 3 tia ngang ngực (giữa, vai trái, vai phải), vẫn thấy tường khi đã áp sát
+local function wallAhead(root, dir, length)
+	local side = Vector3.new(-dir.Z, 0, dir.X)
+	for _, offset in { 0, 0.9, -0.9 } do
+		local origin = root.Position + side * offset + Vector3.new(0, 0.5, 0)
+		local hit = workspace:Raycast(origin, dir * length, rayParams())
+		if hit and not hit.Instance:IsA("TrussPart") then -- thang leo thì không tính
+			return true
+		end
+	end
+	return false
+end
+
+-- Quay sang hướng trống gần hướng muốn đi nhất
+local function dodge(hum, root, dir)
+	local first = math.random() < 0.5 and 1 or -1
+	for _, angle in { 45, 90, 135 } do
+		for _, sign in { first, -first } do
+			local turned = CFrame.Angles(0, math.rad(angle * sign), 0):VectorToWorldSpace(dir)
+			local spot = root.Position + turned * 4
+			if not wallAhead(root, turned, 5) and workspace:Raycast(spot, Vector3.new(0, -10, 0), rayParams()) then
+				hum:MoveTo(spot)
+				task.wait(0.35)
+				return
+			end
+		end
+	end
+	local back = root.Position - dir * 4
+	if findFloor(back) then
+		hum:MoveTo(back)
+		task.wait(0.4)
+	end
+end
+
+-- Đi theo đường đã tính. Nếu bị chặn thì trả về hướng đang đi
+local function followPath(points, hum, root, version)
+	for i = 2, #points do
+		local point = points[i]
+		local jumping = point.Action == Enum.PathWaypointAction.Jump
+		if jumping then hum.Jump = true end
+		hum:MoveTo(point.Position)
+
+		local start = os.clock()
+		local checkTime, checkPos, jumped = start, root.Position, false
+		while running and version == moveVersion and hum.Health > 0 do
+			local diff = point.Position - root.Position
+			local flat = Vector3.new(diff.X, 0, diff.Z)
+			if flat.Magnitude < 2 then break end
+			local dir = flat.Unit
+
+			if not jumping and wallAhead(root, dir, math.min(2.5, flat.Magnitude + 0.5)) then
+				return dir
+			end
+
+			if os.clock() - checkTime > 0.4 then
+				if (root.Position - checkPos).Magnitude < 1 then
+					if jumped then return dir end
+					hum.Jump = true -- lần đầu kẹt: thử nhảy qua vật thấp
+					jumped = true
+				end
+				checkTime, checkPos = os.clock(), root.Position
+			end
+
+			if os.clock() - start > 3 then return dir end
+			task.wait(0.05)
+		end
+		if not running or version ~= moveVersion or hum.Health <= 0 then return end
+	end
+end
+
 local function goTo(goal)
 	local _, hum, root = getBody()
 	if not root then return end
 	local version = moveVersion
-	local path = PathfindingService:CreatePath({
-		AgentRadius = 2,
-		AgentHeight = 5,
-		AgentCanJump = true,
-		AgentCanClimb = true,
-	})
-	local ok = pcall(path.ComputeAsync, path, root.Position, goal)
-	if not ok or path.Status ~= Enum.PathStatus.Success then return end
 
-	local points = path:GetWaypoints()
-	for i = 2, #points do
-		if not running or version ~= moveVersion or hum.Health <= 0 then break end
-		local point = points[i]
-		if point.Action == Enum.PathWaypointAction.Jump then
-			hum.Jump = true
-		end
-		hum:MoveTo(point.Position)
+	for _ = 1, 3 do -- bị chặn thì né rồi tính đường lại, quá 3 lần thì bỏ
+		local points = computePath(root.Position, goal)
+		if not points then return end
+		local blockedDir = followPath(points, hum, root, version)
+		if not blockedDir or not running or version ~= moveVersion then return end
+		dodge(hum, root, blockedDir)
+	end
+	hum:MoveTo(root.Position)
+end
 
-		local start = os.clock()
-		while running and version == moveVersion do
-			local diff = point.Position - root.Position
-			if Vector3.new(diff.X, 0, diff.Z).Magnitude < 3 then break end
-			if os.clock() - start > 2 then -- kẹt
-				hum.Jump = true
-				return
+---------------- NHẢY OBBY ----------------
+local function turn(dir, angle)
+	return CFrame.Angles(0, math.rad(angle), 0):VectorToWorldSpace(dir)
+end
+
+local function groundBelow(pos, fromY, depth)
+	return workspace:Raycast(Vector3.new(pos.X, fromY, pos.Z), Vector3.new(0, -depth, 0), rayParams())
+end
+
+local function isDanger(part) -- tránh part tên có chữ kill / lava
+	local name = part.Name:lower()
+	return name:find("kill") ~= nil or name:find("lava") ~= nil
+end
+
+local function levelAt(pos, feetY) -- còn sàn ngang tầm chân không
+	local hit = groundBelow(pos, feetY + 2, 3.5)
+	return hit ~= nil and not isDanger(hit.Instance)
+end
+
+local function edgeDistance(from, dir, feetY)
+	local d = 0
+	while d < 24 and levelAt(from + dir * (d + 0.5), feetY) do d += 0.5 end
+	return d
+end
+
+local function findPlatform(hum, root, feetY, current)
+	local g = workspace.Gravity
+	local v = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * g * hum.JumpHeight)
+	local maxRise = v * v / (2 * g)
+	local best
+
+	for angle = -100, 100, 10 do
+		local dir = turn(heading, angle)
+		local edge = edgeDistance(root.Position, dir, feetY)
+		if edge >= 24 then continue end
+
+		for d = edge + 0.5, edge + 16, 0.5 do
+			local hit = groundBelow(root.Position + dir * d, feetY + maxRise + 1, maxRise + 16)
+			if not hit then continue end
+			local part = hit.Instance
+			local rise = hit.Position.Y - feetY
+			if part == current or visited[part] or isDanger(part) or hit.Normal.Y < 0.7 or rise > maxRise - 1 then
+				continue
 			end
-			task.wait(0.05)
+			local reach = hum.WalkSpeed * (v + math.sqrt(v * v - 2 * g * rise)) / g * 0.9
+			local gap = d - edge
+			if gap > reach then break end
+
+			local score = gap + math.abs(angle) / 20 + math.max(0, -rise) * 0.5
+			if not best or score < best.score then
+				-- nhắm lùi vào trong một chút, đừng đáp ngay mép
+				local inner = groundBelow(root.Position + dir * (d + 1), feetY + maxRise + 1, maxRise + 16)
+				local spot = (inner and inner.Instance == part) and inner.Position or hit.Position
+				best = { score = score, spot = spot, dir = dir }
+			end
+			break
 		end
 	end
+	return best
 end
+
+local function obbyStep()
+	local char, hum, root = getBody()
+	if not root then return end
+
+	if char ~= lastChar then -- mới bật hoặc vừa hồi sinh
+		lastChar = char
+		visited = {}
+		local look = root.CFrame.LookVector
+		heading = Vector3.new(look.X, 0, look.Z).Unit
+	end
+	if hum.FloorMaterial == Enum.Material.Air then return end
+
+	local legs = hum.RigType == Enum.HumanoidRigType.R6 and 3 or hum.HipHeight + root.Size.Y / 2
+	local feetY = root.Position.Y - legs
+	local below = workspace:Raycast(root.Position, Vector3.new(0, -legs - 2, 0), rayParams())
+	local current = below and below.Instance
+	if current then visited[current] = true end
+
+	local target = findPlatform(hum, root, feetY, current)
+	if not target then -- chưa thấy bục mới: đi tiếp trên sàn đang đứng
+		for _, angle in { 0, 45, -45, 90, -90 } do
+			local dir = turn(heading, angle)
+			local edge = edgeDistance(root.Position, dir, feetY)
+			if edge > 2.5 then
+				heading = dir
+				hum:MoveTo(root.Position + dir * (edge - 1.5))
+				task.wait(math.min(edge / hum.WalkSpeed, 1.5))
+				return
+			end
+		end
+		visited = {}
+		task.wait(1)
+		return
+	end
+
+	local version = moveVersion
+	heading = target.dir
+	hum:MoveTo(target.spot)
+
+	-- chạy tới mép rồi mới nhảy
+	local start = os.clock()
+	while running and obbyOn and version == moveVersion and levelAt(root.Position + heading * 1.2, feetY) do
+		if os.clock() - start > 3 then return end
+		task.wait()
+	end
+	if not (running and obbyOn and version == moveVersion) or hum.FloorMaterial == Enum.Material.Air then return end
+
+	hum.Jump = true
+	hum:MoveTo(target.spot)
+	task.wait(0.2)
+	while hum.FloorMaterial == Enum.Material.Air and hum.Health > 0 and os.clock() - start < 6 do
+		task.wait()
+	end
+	hum:MoveTo(root.Position)
+	task.wait(math.random(2, 5) / 10)
+end
+
+local function scanMap()
+	local version = moveVersion
+	status.Text = "Đang xem map..."
+	if not game:IsLoaded() then game.Loaded:Wait() end
+
+	-- chờ đứng yên trên sàn 1 giây (map mới kịp tải)
+	local start, stable = os.clock(), 0
+	while running and version == moveVersion and stable < 1 and os.clock() - start < 10 do
+		local _, hum = getBody()
+		local dt = task.wait(0.1)
+		stable = (hum and hum.FloorMaterial ~= Enum.Material.Air) and stable + dt or 0
+	end
+
+	local _, _, root = getBody()
+	if not root or not running or version ~= moveVersion then return end
+	local open = 0
+	for i = 0, 15 do
+		local dir = turn(Vector3.new(0, 0, -1), i * 22.5)
+		if not wallAhead(root, dir, 8) and findFloor(root.Position + dir * 6) then
+			open += 1
+		end
+	end
+	status.Text = string.format("Đã xem map: %d/16 hướng trống", open)
+	needScan = false
+end
+
+-- phát hiện teleport hoặc hồi sinh
+local lastPos, lastBody
+RunService.Heartbeat:Connect(function()
+	local char, hum, root = getBody()
+	if not root then return end
+	local pos = root.Position
+	if running and (char ~= lastBody or (lastPos and (pos - lastPos).Magnitude > 25)) then
+		moveVersion += 1
+		needScan = true
+		mode, target, lastChar = "wander", nil, nil
+		hum:MoveTo(pos) -- bỏ điểm đến ở map cũ
+	end
+	lastBody, lastPos = char, pos
+end)
 
 local function moveLoop(myRun)
 	while running and myRun == toggle:GetAttribute("Run") do
 		local _, hum, root = getBody()
 		if root then
-			if mode == "follow" and target and target.Character then
+			if needScan then
+				scanMap()
+			elseif obbyOn and mode == "wander" then
+				obbyStep()
+			elseif mode == "follow" and target and target.Character then
 				local other = target.Character:FindFirstChild("HumanoidRootPart")
 				if other and (other.Position - root.Position).Magnitude > 7 then
 					goTo(other.Position)
@@ -342,22 +577,49 @@ local function moveLoop(myRun)
 	end
 end
 
-toggle.Activated:Connect(function()
-	running = not running
+local function setRunning(value)
+	running = value
 	moveVersion += 1
 	toggle.Text = running and "TẮT" or "BẬT"
 	if running then
 		replyDistance = math.clamp(tonumber(distBox.Text) or 20, 5, 100)
 		cooldown = math.clamp(tonumber(cdBox.Text) or 5, 2, 60)
 		mode = "wander"
+		needScan, lastChar = true, nil
 		local run = (toggle:GetAttribute("Run") or 0) + 1
 		toggle:SetAttribute("Run", run)
 		task.spawn(moveLoop, run)
 	else
+		status.Text = "Đang tắt"
 		local _, hum, root = getBody()
 		if root then hum:MoveTo(root.Position) end
 	end
+	save()
+end
+
+toggle.Activated:Connect(function()
+	closeMenus()
+	setRunning(not running)
 end)
+
+save = function()
+	pcall(TeleportService.SetTeleportSetting, TeleportService, "AIState", {
+		on = running, obby = obbyOn, dist = distBox.Text, cd = cdBox.Text,
+		walk = walkBox.Text, emo = emotionIndex, lang = languageIndex,
+	})
+end
+for _, box in { distBox, cdBox, walkBox } do
+	box.FocusLost:Connect(function() save() end)
+end
+
+local ok, saved = pcall(TeleportService.GetTeleportSetting, TeleportService, "AIState")
+if ok and type(saved) == "table" then
+	distBox.Text, cdBox.Text, walkBox.Text = saved.dist, saved.cd, saved.walk
+	emotionIndex, languageIndex, obbyOn = saved.emo, saved.lang, saved.obby
+	obbyButton.Text = obbyOn and "Bật" or "Tắt"
+	closeMenus()
+	if saved.on then setRunning(true) end
+end
 
 ---------------- TRÒ CHUYỆN ----------------
 TextChatService.MessageReceived:Connect(function(message)
@@ -370,6 +632,12 @@ TextChatService.MessageReceived:Connect(function(message)
 	local other = speaker and speaker.Character and speaker.Character:FindFirstChild("HumanoidRootPart")
 	if not root or not other then return end
 	if (other.Position - root.Position).Magnitude > replyDistance then return end
+
+	local remote = ReplicatedStorage:FindFirstChild("AIChat")
+	if not remote then
+		warn("[AI] Chưa thấy server. Kiểm tra Script trong ServerScriptService")
+		return
+	end
 
 	busy = true
 	local ok, result = pcall(function()
